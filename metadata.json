@@ -1,0 +1,6 @@
+{
+  "name": "Trinetra AI",
+  "description": "The Third Eye Against Telugu & Tenglish Scams — real-time background SMS & WhatsApp scam protection utility powered by Gemini.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
