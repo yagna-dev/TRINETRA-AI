@@ -1,62 +1,56 @@
 package com.example.background
 
 import android.app.Notification
+import android.content.ComponentName
+import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
-import com.example.ai.ScamAnalyzer
-import com.example.ai.ScamVerdict
+import com.example.data.CaptureStatusTracker
 import com.example.data.ShieldPreferences
-import com.example.data.ThreatRepository
 import com.example.data.ThreatSource
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
 
 class ChatNotificationListenerService : NotificationListenerService() {
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val recentMessageHashes = ConcurrentHashMap<String, Long>()
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        CaptureStatusTracker.setListenerConnected(applicationContext, true)
+        Log.d(TAG, "NotificationListenerService connected.")
+    }
+
+    override fun onListenerDisconnected() {
+        CaptureStatusTracker.setListenerConnected(applicationContext, false)
+        Log.w(TAG, "NotificationListenerService disconnected; requesting rebind.")
+        try {
+            requestRebind(ComponentName(this, ChatNotificationListenerService::class.java))
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to request NotificationListenerService rebind", e)
+        }
+        super.onListenerDisconnected()
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
-        if (!ShieldPreferences.isShieldActive(applicationContext)) return
+        val appContext = applicationContext
+
+        if (!ShieldPreferences.isShieldActive(appContext)) return
         if (sbn.packageName == packageName) return
         if (sbn.isOngoing) return
 
-        val packageName = sbn.packageName
-        if (packageName !in MONITORED_PACKAGES) return
+        val pkg = sbn.packageName
+        if (pkg !in MONITORED_PACKAGES) return
 
         val notification = sbn.notification ?: return
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
 
         val extras = notification.extras ?: return
-        val sender = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
-        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
-        val normalText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
-        val messageText = bigText.ifEmpty { normalText }
+        val sender = extractSender(extras)
+        val messageText = extractMessageText(extras)
 
         if (messageText.isBlank()) return
         if (isSystemNoiseMessage(messageText)) return
 
-        val dedupeKey = "$packageName|$sender|$messageText"
-        val now = System.currentTimeMillis()
-        val previous = recentMessageHashes.put(dedupeKey, now)
-        if (previous != null && (now - previous) < DEDUPE_WINDOW_MS) {
-            return
-        }
-        pruneOldEntries(now)
-
-        val source = if (packageName.contains("whatsapp", ignoreCase = true)) {
-            ThreatSource.WHATSAPP
-        } else {
-            ThreatSource.SMS
-        }
-
-        val sourceLabel = when (packageName) {
+        val sourceLabel = when (pkg) {
             "com.whatsapp", "com.whatsapp.w4b" -> "WhatsApp"
             "org.telegram.messenger" -> "Telegram"
             "com.google.android.apps.messaging", "com.samsung.android.messaging" -> "SMS"
@@ -64,64 +58,83 @@ class ChatNotificationListenerService : NotificationListenerService() {
         }
 
         val finalSender = sender.ifEmpty { sourceLabel }
-        val appContext = applicationContext
 
-        serviceScope.launch {
-            try {
-                val result = ScamAnalyzer.analyze(
-                    sender = finalSender,
-                    messageText = messageText,
-                    sourceLabel = sourceLabel
-                )
-                val repo = ThreatRepository.from(appContext)
-                val recordId = repo.recordAnalysis(
-                    source = source,
-                    sender = finalSender,
-                    messageText = messageText,
-                    result = result
-                )
-                if (result.verdict != ScamVerdict.SAFE) {
-                    NotificationHelper.showThreatAlertNotification(
-                        context = appContext,
-                        recordId = recordId,
-                        sender = finalSender,
-                        sourceLabel = sourceLabel,
-                        result = result
-                    )
-                }
-                Log.d(TAG, "$sourceLabel analyzed ($finalSender): ${result.verdict.label} (${result.riskScore})")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to analyze notification from $packageName", e)
-            }
+        // Strict 5-second "$sender|$messageBody" deduplication with per-call expiry eviction
+        if (CaptureStatusTracker.isDuplicateAndMark(finalSender, messageText)) {
+            Log.d(TAG, "Skipped duplicate $sourceLabel notification within 5s from $finalSender")
+            return
         }
+
+        val source = if (pkg.contains("whatsapp", ignoreCase = true)) {
+            ThreatSource.WHATSAPP
+        } else {
+            ThreatSource.SMS
+        }
+
+        val timestamp = System.currentTimeMillis()
+        CaptureStatusTracker.recordEvent(
+            context = appContext,
+            source = sourceLabel,
+            sender = finalSender,
+            statusText = "Intercepted • Queued for scan…"
+        )
+
+        ScamScanWorker.enqueue(
+            context = appContext,
+            source = source,
+            sourceLabel = sourceLabel,
+            sender = finalSender,
+            messageBody = messageText,
+            timestamp = timestamp
+        )
+        Log.d(TAG, "Queued $sourceLabel notification from $finalSender for WorkManager analysis.")
     }
 
     override fun onDestroy() {
-        serviceScope.cancel()
+        CaptureStatusTracker.setListenerConnected(applicationContext, false)
         super.onDestroy()
     }
 
+    private fun extractSender(extras: Bundle): String {
+        val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        return title.ifEmpty { convTitle }
+    }
+
+    private fun extractMessageText(extras: Bundle): String {
+        // Read EXTRA_BIG_TEXT first so long messages are not truncated, falling back to EXTRA_TEXT
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        if (bigText.isNotEmpty()) return bigText
+
+        val normalText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        if (normalText.isNotEmpty()) return normalText
+
+        // Fallback for multi-line WhatsApp / MessagingStyle summaries
+        val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+        if (!lines.isNullOrEmpty()) {
+            val lastLine = lines.lastOrNull { !it.isNullOrBlank() }?.toString()?.trim().orEmpty()
+            if (lastLine.isNotEmpty()) return lastLine
+        }
+
+        return ""
+    }
+
     private fun isSystemNoiseMessage(text: String): Boolean {
-        val lower = text.lowercase()
+        val lower = text.lowercase().trim()
         return lower == "checking for new messages" ||
-            lower.endsWith("new messages") ||
+            lower == "searching for new messages" ||
+            SUMMARY_COUNT_REGEX.matches(lower) ||
+            CHATS_SUMMARY_REGEX.containsMatchIn(lower) ||
             lower == "whatsapp web is currently active" ||
             lower.startsWith("backing up messages") ||
             lower.startsWith("missed voice call") ||
             lower.startsWith("missed video call")
     }
 
-    private fun pruneOldEntries(now: Long) {
-        if (recentMessageHashes.size > 60) {
-            recentMessageHashes.entries.removeIf { (_, ts) -> (now - ts) > DEDUPE_WINDOW_MS }
-        }
-    }
-
     companion object {
         private const val TAG = "TrinetraNotifListener"
-        private const val DEDUPE_WINDOW_MS = 60_000L
+        private val SUMMARY_COUNT_REGEX = Regex("^\\d+\\s+new\\s+messages?$")
+        private val CHATS_SUMMARY_REGEX = Regex("\\b\\d+\\s+messages?\\s+from\\s+\\d+\\s+chats?\\b")
 
         private val MONITORED_PACKAGES = setOf(
             "com.whatsapp",

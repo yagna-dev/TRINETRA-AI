@@ -117,12 +117,16 @@ object ScamAnalyzer {
         return false
     }
 
-    private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T {
+    private suspend fun <T> runWithFallback(
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
+        block: suspend (GenerativeModel) -> T
+    ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
+            return withTimeout(primaryTimeoutMs) { block(primaryModel) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; failing over", e)
+            Log.w(TAG, "Primary model timed out after ${primaryTimeoutMs}ms; failing over", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -131,13 +135,15 @@ object ScamAnalyzer {
             }
             Log.w(TAG, "Primary model transient error; failing over", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
+        return withTimeout(fallbackTimeoutMs) { block(fallbackModel) }
     }
 
     suspend fun analyze(
         sender: String,
         messageText: String,
-        sourceLabel: String
+        sourceLabel: String,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS
     ): ScamAnalysisResult {
         val cleanSender = sender.trim().ifEmpty { "Unknown Sender" }
         val cleanBody = messageText.trim()
@@ -148,7 +154,10 @@ object ScamAnalyzer {
             $cleanBody
         """.trimIndent()
 
-        val jsonString = runWithFallback { model ->
+        val jsonString = runWithFallback(
+            primaryTimeoutMs = primaryTimeoutMs,
+            fallbackTimeoutMs = fallbackTimeoutMs
+        ) { model ->
             val buffer = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
                 val delta = chunk.text

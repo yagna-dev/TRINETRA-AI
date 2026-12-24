@@ -13,7 +13,8 @@ class ThreatRepository(private val dao: ThreatDao) {
         source: ThreatSource,
         sender: String,
         messageText: String,
-        result: ScamAnalysisResult
+        result: ScamAnalysisResult,
+        timestamp: Long = System.currentTimeMillis()
     ): Long {
         val record = ThreatRecord(
             source = source.name,
@@ -25,13 +26,27 @@ class ThreatRepository(private val dao: ThreatDao) {
             flaggedPhrasesJson = ThreatRecord.encodePhrases(result.flaggedPhrases),
             explanationTelugu = result.explanationTelugu,
             explanationEnglish = result.explanationEnglish,
-            timestamp = System.currentTimeMillis(),
+            timestamp = timestamp,
             isDismissed = false
         )
         return dao.insertThreat(record)
     }
 
     suspend fun getById(id: Long): ThreatRecord? = dao.getThreatById(id)
+
+    suspend fun getAllSnapshot(): List<ThreatRecord> = dao.getAllThreatsSnapshot()
+
+    suspend fun insertIfMissingFromCloud(record: ThreatRecord): Boolean {
+        val existing = dao.countMatching(
+            source = record.source,
+            sender = record.sender,
+            messageText = record.messageText,
+            timestamp = record.timestamp
+        )
+        if (existing > 0) return false
+        dao.insertThreat(record.copy(id = 0L))
+        return true
+    }
 
     suspend fun markDismissed(id: Long) = dao.markDismissed(id)
 

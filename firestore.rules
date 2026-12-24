@@ -1,0 +1,166 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidServerTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.displayName is string &&
+             data.displayName.size() <= 120 &&
+             data.email is string &&
+             data.email.size() <= 254 &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             data.shieldActive is bool &&
+             (!('welcomeEmailSent' in data) || data.welcomeEmailSent is bool) &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidGuardianSettings(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.enabled is bool &&
+             data.userName is string &&
+             data.userName.size() <= 80 &&
+             data.phoneDigits10 is string &&
+             (data.phoneDigits10.size() == 0 || data.phoneDigits10.matches('^[0-9]{10}$')) &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    function isValidThreatLogEntry(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.source is string &&
+             data.source in ['SMS', 'WHATSAPP', 'MANUAL', 'SCREENSHOT', 'CAMERA'] &&
+             data.sender is string &&
+             data.sender.size() >= 1 &&
+             data.sender.size() <= 200 &&
+             data.messageText is string &&
+             data.messageText.size() >= 1 &&
+             data.messageText.size() <= 5000 &&
+             data.riskScore is int &&
+             data.riskScore >= 0 &&
+             data.riskScore <= 100 &&
+             data.verdict is string &&
+             data.verdict in ['Safe', 'Suspicious', 'High Risk Scam'] &&
+             data.scamCategory is string &&
+             data.scamCategory.size() >= 1 &&
+             data.scamCategory.size() <= 80 &&
+             data.flaggedPhrases is list &&
+             data.flaggedPhrases.size() <= 25 &&
+             (data.flaggedPhrases.size() == 0 || data.flaggedPhrases[0] is string) &&
+             data.explanationTelugu is string &&
+             data.explanationTelugu.size() <= 1500 &&
+             data.explanationEnglish is string &&
+             data.explanationEnglish.size() <= 1500 &&
+             data.dismissed is bool &&
+             data.occurredAt is int &&
+             data.occurredAt >= 0 &&
+             isValidServerTimestamp(data.createdAt) &&
+             isValidServerTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if isOwner(userId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'email', 'shieldActive', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'photoUrl', 'shieldActive', 'welcomeEmailSent', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoUrl', 'shieldActive', 'welcomeEmailSent', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /settings/{settingId} {
+        allow get: if isOwner(userId) && isValidId(userId) && settingId == 'guardian';
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         settingId == 'guardian' &&
+                         incoming().keys().hasAll(['userId', 'enabled', 'userName', 'phoneDigits10', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'enabled', 'userName', 'phoneDigits10', 'createdAt', 'updatedAt']) &&
+                         isValidGuardianSettings(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         settingId == 'guardian' &&
+                         isValidGuardianSettings(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'userName', 'phoneDigits10', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && settingId == 'guardian';
+      }
+
+      match /threats/{threatId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(threatId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(threatId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'source', 'sender', 'messageText', 'riskScore',
+                           'verdict', 'scamCategory', 'flaggedPhrases',
+                           'explanationTelugu', 'explanationEnglish',
+                           'dismissed', 'occurredAt', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'source', 'sender', 'messageText', 'riskScore',
+                           'verdict', 'scamCategory', 'flaggedPhrases',
+                           'explanationTelugu', 'explanationEnglish',
+                           'dismissed', 'occurredAt', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidThreatLogEntry(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(threatId) &&
+                         isValidThreatLogEntry(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['dismissed', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(threatId);
+      }
+    }
+  }
+}

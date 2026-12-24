@@ -1,0 +1,177 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated Trinetra AI user profile and shield state stored under /users/{userId}.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this profile document."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Google account display name (max 120 chars)."
+        },
+        "email": {
+          "type": "string",
+          "description": "Google account email address (max 254 chars, strictly owner-only)."
+        },
+        "photoUrl": {
+          "type": "string",
+          "description": "Optional Google profile photo URL (max 500 chars)."
+        },
+        "shieldActive": {
+          "type": "boolean",
+          "description": "Whether Auto-Protect Shield is enabled."
+        },
+        "welcomeEmailSent": {
+          "type": "boolean",
+          "description": "Whether the one-time EmailJS welcome email has been sent."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set once on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on writes via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "displayName", "email", "shieldActive", "createdAt", "updatedAt"]
+    },
+    "GuardianSettings": {
+      "title": "GuardianSettings",
+      "description": "Trusted family contact alert configuration isolated per user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning these settings."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether Family Guardian alerts are enabled."
+        },
+        "userName": {
+          "type": "string",
+          "description": "Display name or relation such as Amma or Dad (max 80 chars)."
+        },
+        "phoneDigits10": {
+          "type": "string",
+          "description": "Trusted Indian mobile number as 10 digits or empty string."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on edits via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": ["userId", "enabled", "userName", "phoneDigits10", "createdAt", "updatedAt"]
+    },
+    "ThreatLogEntry": {
+      "title": "ThreatLogEntry",
+      "description": "Synced scam analysis record belonging to a single user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this record."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["SMS", "WHATSAPP", "MANUAL", "SCREENSHOT", "CAMERA"],
+          "description": "Capture channel for the analyzed message or image."
+        },
+        "sender": {
+          "type": "string",
+          "description": "Sender label or number (max 200 chars)."
+        },
+        "messageText": {
+          "type": "string",
+          "description": "Analyzed message or extracted screenshot text (max 5000 chars)."
+        },
+        "riskScore": {
+          "type": "integer",
+          "description": "Scam risk score from 0 to 100."
+        },
+        "verdict": {
+          "type": "string",
+          "enum": ["Safe", "Suspicious", "High Risk Scam"],
+          "description": "Classification verdict."
+        },
+        "scamCategory": {
+          "type": "string",
+          "description": "Short scam category label (max 80 chars)."
+        },
+        "flaggedPhrases": {
+          "type": "array",
+          "description": "Up to 25 verbatim trigger words or links flagged by Gemini."
+        },
+        "explanationTelugu": {
+          "type": "string",
+          "description": "Reassuring explanation in Telugu script (max 1500 chars)."
+        },
+        "explanationEnglish": {
+          "type": "string",
+          "description": "Reassuring explanation in English (max 1500 chars)."
+        },
+        "dismissed": {
+          "type": "boolean",
+          "description": "Whether the user dismissed this threat alert."
+        },
+        "occurredAt": {
+          "type": "integer",
+          "description": "Client interception epoch timestamp in milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set on creation via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp updated on edits via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "source",
+        "sender",
+        "messageText",
+        "riskScore",
+        "verdict",
+        "scamCategory",
+        "flaggedPhrases",
+        "explanationTelugu",
+        "explanationEnglish",
+        "dismissed",
+        "occurredAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Per-user profile document storing account metadata and shield status."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/GuardianSettings" },
+      "description": "Per-user settings documents (doc id: guardian)."
+    },
+    "/users/{userId}/threats/{threatId}": {
+      "schema": { "$ref": "#/entities/ThreatLogEntry" },
+      "description": "Per-user synced threat analysis records."
+    }
+  }
+}

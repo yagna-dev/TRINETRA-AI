@@ -93,6 +93,15 @@ object NotificationHelper {
             false
         }
 
+        // Silently alert Family Guardian contact on High Risk Scam even if notifications are muted
+        if (isHighRisk) {
+            GuardianSmsSender.sendAutoAlertIfEnabled(
+                context = context,
+                scamCategory = result.scamCategory,
+                riskScore = result.riskScore
+            )
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,

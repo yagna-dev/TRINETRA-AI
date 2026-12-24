@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.FamilyRestroom
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.Shield
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.outlined.RemoveRedEye
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -52,12 +54,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ai.ScamVerdict
+import com.example.data.CaptureStatus
 import com.example.data.ThreatRecord
 import com.example.ui.ShieldDashboardState
 import com.example.ui.components.ImageScanCard
 import com.example.ui.components.PermissionStatusRow
 import com.example.ui.components.ShieldOrbButton
 import com.example.ui.components.StatMetricCard
+import com.example.ui.components.formatThreatTime
 import com.example.ui.components.verdictAccentColor
 import com.example.ui.components.verdictContainerColor
 import com.example.ui.components.verdictIcon
@@ -66,11 +70,16 @@ import com.example.ui.theme.TrinetraThemeExtras
 @Composable
 fun ShieldScreen(
     state: ShieldDashboardState,
+    captureStatus: CaptureStatus,
     isTestingAlert: Boolean,
     isScanningImage: Boolean,
+    isGuardianActive: Boolean,
+    userInitial: String,
     imageScanError: String?,
     onToggleShield: () -> Unit,
     onTestAlertSound: () -> Unit,
+    onOpenGuardian: () -> Unit,
+    onOpenAccount: () -> Unit,
     onUploadScreenshot: () -> Unit,
     onCapturePhoto: () -> Unit,
     onDismissImageError: () -> Unit,
@@ -103,7 +112,7 @@ fun ShieldScreen(
             // Top Brand Header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Image(
@@ -115,11 +124,39 @@ fun ShieldScreen(
                         .clip(RoundedCornerShape(10.dp))
                 )
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(activeAccent.copy(alpha = 0.14f))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(activeAccent)
+                            )
+                            Text(
+                                text = if (state.isShieldActive) "LIVE" else "PAUSED",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = activeAccent
+                            )
+                        }
+                    }
                     Text(
                         text = stringResource(R.string.app_tagline),
                         style = MaterialTheme.typography.bodySmall,
@@ -128,27 +165,52 @@ fun ShieldScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                // Compact Live Pill
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(activeAccent.copy(alpha = 0.14f))
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                // Family Guardian Quick Access Button
+                IconButton(
+                    onClick = onOpenGuardian,
+                    modifier = Modifier.testTag("open_family_guardian_button")
+                ) {
+                    Box {
+                        Icon(
+                            imageVector = Icons.Filled.FamilyRestroom,
+                            contentDescription = stringResource(R.string.title_family_guardian),
+                            tint = if (isGuardianActive) {
+                                TrinetraThemeExtras.colors.safe
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(24.dp)
+                        )
+                        if (isGuardianActive) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(TrinetraThemeExtras.colors.safe)
+                                    .align(Alignment.TopEnd)
+                            )
+                        }
+                    }
+                }
+                // Account & Cloud Sync Button
+                IconButton(
+                    onClick = onOpenAccount,
+                    modifier = Modifier.testTag("open_account_button")
                 ) {
                     Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(7.dp)
+                            .size(30.dp)
                             .clip(CircleShape)
-                            .background(activeAccent)
-                    )
-                    Text(
-                        text = if (state.isShieldActive) "LIVE" else "PAUSED",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = activeAccent
-                    )
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.2f))
+                    ) {
+                        Text(
+                            text = userInitial,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
 
@@ -305,6 +367,80 @@ fun ShieldScreen(
                         isGranted = false,
                         onEnableClick = onRequestPostNotifications,
                         testTag = "enable_post_notifications_button"
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Background Capture Debug Status & Last-Captured Timestamp
+            val listenerOk = captureStatus.isListenerConnected || state.permissions.notificationAccessGranted
+            val statusDotColor = if (listenerOk || state.permissions.smsGranted) {
+                TrinetraThemeExtras.colors.safe
+            } else {
+                TrinetraThemeExtras.colors.suspicious
+            }
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, TrinetraThemeExtras.colors.cardBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("capture_status_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(statusDotColor)
+                        )
+                        Text(
+                            text = "CAPTURE STATUS",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (captureStatus.isListenerConnected) {
+                                "Listener Active"
+                            } else if (state.permissions.notificationAccessGranted) {
+                                "Access Granted"
+                            } else {
+                                "Access Missing"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (listenerOk) {
+                                TrinetraThemeExtras.colors.safe
+                            } else {
+                                TrinetraThemeExtras.colors.suspicious
+                            }
+                        )
+                    }
+                    if (captureStatus.lastTimestamp > 0L) {
+                        Text(
+                            text = "Last: ${captureStatus.lastSource} • ${captureStatus.lastSender} • ${formatThreatTime(captureStatus.lastTimestamp)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Text(
+                        text = captureStatus.lastStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }

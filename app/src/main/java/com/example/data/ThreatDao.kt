@@ -11,6 +11,19 @@ interface ThreatDao {
     @Query("SELECT * FROM threat_records ORDER BY timestamp DESC")
     fun getAllThreats(): Flow<List<ThreatRecord>>
 
+    @Query("SELECT * FROM threat_records ORDER BY timestamp DESC")
+    suspend fun getAllThreatsSnapshot(): List<ThreatRecord>
+
+    @Query(
+        "SELECT COUNT(*) FROM threat_records WHERE source = :source AND sender = :sender AND messageText = :messageText AND timestamp = :timestamp"
+    )
+    suspend fun countMatching(
+        source: String,
+        sender: String,
+        messageText: String,
+        timestamp: Long
+    ): Int
+
     @Query("SELECT COUNT(*) FROM threat_records")
     fun getTotalScannedCount(): Flow<Int>
 

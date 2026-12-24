@@ -4,28 +4,43 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.ImageUtils
 import com.example.ai.ScamAnalyzer
 import com.example.ai.ScamVerdict
+import com.example.auth.WelcomeEmailResult
+import com.example.auth.WelcomeEmailSender
+import com.example.background.GuardianSendResult
+import com.example.background.GuardianSmsSender
 import com.example.background.NotificationHelper
 import com.example.background.UrgentAlertPlayer
+import com.example.data.CaptureStatus
+import com.example.data.CaptureStatusTracker
+import com.example.data.GuardianConfig
+import com.example.data.GuardianPreferences
 import com.example.data.ShieldPreferences
 import com.example.data.ThreatRecord
 import com.example.data.ThreatRepository
 import com.example.data.ThreatSource
+import com.example.data.cloud.CloudSyncRepository
 import com.example.tts.TeluguVoiceHelper
+import com.example.ui.components.CloudSyncStatus
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -39,8 +54,15 @@ enum class ThreatFilter(val label: String) {
 enum class TrinetraDestination(val route: String) {
     SHIELD("shield"),
     LOG("threat_log"),
-    SCAN("manual_scan")
+    SCAN("manual_scan"),
+    GUARDIAN("family_guardian")
 }
+
+data class GuardianUiNotice(
+    val message: String,
+    val fallbackPhone: String? = null,
+    val fallbackBody: String? = null
+)
 
 sealed interface ManualScanState {
     data object Idle : ManualScanState
@@ -65,11 +87,16 @@ data class ShieldDashboardState(
     val permissions: PermissionStatus = PermissionStatus()
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val repository = ThreatRepository.from(application)
-    private val voiceHelper = TeluguVoiceHelper(application)
+class MainViewModel(
+    private val app: Application,
+    private val currentUserId: String,
+    private val cloudRepository: CloudSyncRepository,
+    initialUser: FirebaseUser? = null
+) : ViewModel() {
+    private val repository = ThreatRepository.from(app)
+    private val voiceHelper = TeluguVoiceHelper(app)
 
-    private val _isShieldActive = MutableStateFlow(ShieldPreferences.isShieldActive(application))
+    private val _isShieldActive = MutableStateFlow(ShieldPreferences.isShieldActive(app))
     private val _activeFilter = MutableStateFlow(ThreatFilter.ALL)
     private val _permissions = MutableStateFlow(readPermissions())
 
@@ -88,10 +115,195 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _imageScanError = MutableStateFlow<String?>(null)
     val imageScanError: StateFlow<String?> = _imageScanError.asStateFlow()
 
+    private val _guardianConfig = MutableStateFlow(GuardianPreferences.loadConfig(app))
+    val guardianConfig: StateFlow<GuardianConfig> = _guardianConfig.asStateFlow()
+
+    private val _sendSmsGranted = MutableStateFlow(GuardianSmsSender.hasSendSmsPermission(app))
+    val sendSmsGranted: StateFlow<Boolean> = _sendSmsGranted.asStateFlow()
+
+    private val _guardianNotice = MutableStateFlow<GuardianUiNotice?>(null)
+    val guardianNotice: StateFlow<GuardianUiNotice?> = _guardianNotice.asStateFlow()
+
+    private val _cloudSyncStatus = MutableStateFlow<CloudSyncStatus>(CloudSyncStatus.Idle)
+    val cloudSyncStatus: StateFlow<CloudSyncStatus> = _cloudSyncStatus.asStateFlow()
+
+    private val _welcomeEmailNotice = MutableStateFlow<String?>(null)
+    val welcomeEmailNotice: StateFlow<String?> = _welcomeEmailNotice.asStateFlow()
+
     val isSpeaking: StateFlow<Boolean> = voiceHelper.isSpeaking
     val activeUtteranceText: StateFlow<String?> = voiceHelper.activeUtteranceText
     val voiceStatusMessage: StateFlow<String?> = voiceHelper.voiceStatusMessage
     val isTestingAlert: StateFlow<Boolean> = UrgentAlertPlayer.isPlaying
+    val captureStatus: StateFlow<CaptureStatus> = CaptureStatusTracker.status
+
+    private var guardianSyncJob: Job? = null
+    private var threatsSyncJob: Job? = null
+    private var sessionActive = false
+
+    init {
+        CaptureStatusTracker.refreshFromPrefs(app)
+        if (currentUserId.isNotBlank()) {
+            ensureSessionStarted(initialUser)
+        }
+    }
+
+    /**
+     * Runs once per active sign-in session (safe across rotations, and re-runs cleanly if the user
+     * signs out and signs back in with the same UID while MainActivity stays alive).
+     */
+    fun ensureSessionStarted(user: FirebaseUser?) {
+        if (currentUserId.isBlank() || sessionActive) return
+        sessionActive = true
+        startCloudSync(user ?: Firebase.auth.currentUser)
+    }
+
+    fun clearWelcomeEmailNotice() {
+        _welcomeEmailNotice.value = null
+    }
+
+    private fun startCloudSync(user: FirebaseUser?) {
+        _cloudSyncStatus.value = CloudSyncStatus.Syncing
+
+        if (user != null) {
+            viewModelScope.launch {
+                val profileResult = cloudRepository.upsertUserProfile(user, _isShieldActive.value)
+                profileResult
+                    .onSuccess { needsWelcomeEmail ->
+                        val email = user.email?.trim().orEmpty()
+                        if (needsWelcomeEmail && email.isNotEmpty()) {
+                            try {
+                                when (
+                                    val result = WelcomeEmailSender.sendWelcomeEmail(
+                                        toEmail = email,
+                                        toName = user.displayName
+                                    )
+                                ) {
+                                    WelcomeEmailResult.Sent -> {
+                                        val markResult = cloudRepository.markWelcomeEmailSent(user.uid)
+                                        if (markResult.isSuccess) {
+                                            _welcomeEmailNotice.value = "Welcome email sent!"
+                                        } else {
+                                            val err = markResult.exceptionOrNull()?.localizedMessage ?: "Firestore update failed"
+                                            _welcomeEmailNotice.value = "Welcome email sent, but flag update failed: $err"
+                                        }
+                                    }
+                                    is WelcomeEmailResult.SkippedMissingConfig -> {
+                                        _welcomeEmailNotice.value =
+                                            "EmailJS failed: missing ${result.missingKeys.joinToString(", ")} in Secrets panel"
+                                    }
+                                    WelcomeEmailResult.SkippedEmptyEmail -> {
+                                        _welcomeEmailNotice.value = "EmailJS failed: Google account has no email"
+                                    }
+                                    is WelcomeEmailResult.Failed -> {
+                                        _welcomeEmailNotice.value = "EmailJS failed: ${result.reason}"
+                                    }
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                val reason = e.localizedMessage ?: e::class.java.simpleName
+                                Log.w(TAG, "Welcome email flow skipped safely: $reason", e)
+                                _welcomeEmailNotice.value = "EmailJS failed: $reason"
+                            }
+                        }
+                    }
+                    .onFailure { error ->
+                        val msg = error.localizedMessage ?: "Profile sync failed"
+                        _cloudSyncStatus.value = CloudSyncStatus.Error(msg)
+                        _welcomeEmailNotice.value = "Profile check failed: $msg"
+                    }
+            }
+        }
+
+        guardianSyncJob?.cancel()
+        guardianSyncJob = viewModelScope.launch {
+            cloudRepository.observeGuardianSettings(currentUserId)
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "Error observing guardian settings", rootError)
+                    _cloudSyncStatus.value = CloudSyncStatus.Error(
+                        rootError.localizedMessage ?: "Unable to sync Family Guardian settings"
+                    )
+                }
+                .collect { cloudSettings ->
+                    if (cloudSettings != null) {
+                        val mapped = cloudSettings.toLocalConfig()
+                        if (mapped != _guardianConfig.value) {
+                            GuardianPreferences.saveConfig(app, mapped)
+                            _guardianConfig.value = mapped
+                        }
+                    }
+                    if (_cloudSyncStatus.value !is CloudSyncStatus.Error) {
+                        _cloudSyncStatus.value = CloudSyncStatus.Synced
+                    }
+                }
+        }
+
+        threatsSyncJob?.cancel()
+        threatsSyncJob = viewModelScope.launch {
+            cloudRepository.observeThreats(currentUserId)
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError == null && error is CancellationException) throw error
+                    val rootError = firestoreError ?: error
+                    Log.w(TAG, "Error observing synced threats", rootError)
+                    _cloudSyncStatus.value = CloudSyncStatus.Error(
+                        rootError.localizedMessage ?: "Unable to sync Threat Log"
+                    )
+                }
+                .collect { cloudThreats ->
+                    withContext(Dispatchers.IO) {
+                        cloudThreats.forEach { cloudRecord ->
+                            repository.insertIfMissingFromCloud(cloudRecord.toLocalThreatRecord())
+                        }
+                    }
+                    if (_cloudSyncStatus.value !is CloudSyncStatus.Error) {
+                        _cloudSyncStatus.value = CloudSyncStatus.Synced
+                    }
+                }
+        }
+    }
+
+    fun syncAllToCloud() {
+        if (currentUserId.isBlank()) return
+        viewModelScope.launch {
+            _cloudSyncStatus.value = CloudSyncStatus.Syncing
+            val guardianRes = cloudRepository.saveGuardianSettings(currentUserId, _guardianConfig.value)
+            val shieldRes = cloudRepository.updateShieldActive(currentUserId, _isShieldActive.value)
+            var lastError: Throwable? = guardianRes.exceptionOrNull() ?: shieldRes.exceptionOrNull()
+
+            val localThreats = withContext(Dispatchers.IO) { repository.getAllSnapshot() }
+            for (record in localThreats) {
+                val res = cloudRepository.uploadThreatRecord(currentUserId, record)
+                if (res.isFailure && lastError == null) {
+                    lastError = res.exceptionOrNull()
+                }
+            }
+
+            _cloudSyncStatus.value = if (lastError != null) {
+                CloudSyncStatus.Error(lastError.localizedMessage ?: "Sync incomplete")
+            } else {
+                CloudSyncStatus.Synced
+            }
+        }
+    }
+
+    fun prepareForSignOut() {
+        sessionActive = false
+        guardianSyncJob?.cancel()
+        threatsSyncJob?.cancel()
+        guardianSyncJob = null
+        threatsSyncJob = null
+        _welcomeEmailNotice.value = null
+        UrgentAlertPlayer.stop()
+        voiceHelper.stop()
+    }
 
     val dashboardState: StateFlow<ShieldDashboardState> = combine(
         _isShieldActive,
@@ -125,22 +337,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private fun readPermissions(): PermissionStatus {
-        val ctx = getApplication<Application>()
         return PermissionStatus(
-            smsGranted = NotificationHelper.hasSmsPermissions(ctx),
-            notificationAccessGranted = NotificationHelper.isNotificationServiceEnabled(ctx),
-            postNotificationsGranted = NotificationHelper.hasPostNotificationsPermission(ctx)
+            smsGranted = NotificationHelper.hasSmsPermissions(app),
+            notificationAccessGranted = NotificationHelper.isNotificationServiceEnabled(app),
+            postNotificationsGranted = NotificationHelper.hasPostNotificationsPermission(app)
         )
     }
 
     fun refreshPermissions() {
         _permissions.value = readPermissions()
+        _sendSmsGranted.value = GuardianSmsSender.hasSendSmsPermission(app)
+        CaptureStatusTracker.refreshFromPrefs(app)
     }
 
     fun toggleShield() {
         val next = !_isShieldActive.value
-        ShieldPreferences.setShieldActive(getApplication(), next)
+        ShieldPreferences.setShieldActive(app, next)
         _isShieldActive.value = next
+        if (currentUserId.isNotBlank()) {
+            viewModelScope.launch {
+                cloudRepository.updateShieldActive(currentUserId, next)
+            }
+        }
     }
 
     fun navigateTo(destination: TrinetraDestination) {
@@ -174,13 +392,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissAlert(record: ThreatRecord) {
         viewModelScope.launch {
             repository.markDismissed(record.id)
+            if (currentUserId.isNotBlank()) {
+                cloudRepository.markThreatDismissed(currentUserId, record)
+            }
             selectAlert(null)
         }
     }
 
     fun deleteThreat(id: Long) {
         viewModelScope.launch {
+            val existing = repository.getById(id)
             repository.deleteById(id)
+            if (existing != null && currentUserId.isNotBlank()) {
+                cloudRepository.deleteThreat(currentUserId, existing)
+            }
             if (_selectedAlert.value?.id == id) {
                 selectAlert(null)
             }
@@ -190,6 +415,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearAllLogs() {
         viewModelScope.launch {
             repository.clearAll()
+            if (currentUserId.isNotBlank()) {
+                cloudRepository.clearAllThreats(currentUserId)
+            }
             selectAlert(null)
         }
     }
@@ -230,8 +458,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isDismissed = false
                 )
                 _manualScanState.value = ManualScanState.Result(saved)
+                if (currentUserId.isNotBlank()) {
+                    viewModelScope.launch {
+                        cloudRepository.uploadThreatRecord(currentUserId, saved)
+                    }
+                }
                 if (NotificationHelper.isHighRiskAlarm(result)) {
-                    UrgentAlertPlayer.playHighRiskAlert(getApplication())
+                    UrgentAlertPlayer.playHighRiskAlert(app)
+                    triggerGuardianAlertWithNotice(result.scamCategory, result.riskScore)
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Manual scan timed out", e)
@@ -255,7 +489,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _imageScanError.value = null
             try {
                 val bitmap = withContext(Dispatchers.IO) {
-                    ImageUtils.decodeScaledBitmap(getApplication(), uri)
+                    ImageUtils.decodeScaledBitmap(app, uri)
                 }
                 analyzeAndPresentImage(bitmap, ThreatSource.SCREENSHOT)
             } catch (e: TimeoutCancellationException) {
@@ -326,8 +560,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isDismissed = false
         )
         _selectedAlert.value = saved
+        if (currentUserId.isNotBlank()) {
+            viewModelScope.launch {
+                cloudRepository.uploadThreatRecord(currentUserId, saved)
+            }
+        }
         if (NotificationHelper.isHighRiskAlarm(result)) {
-            UrgentAlertPlayer.playHighRiskAlert(getApplication())
+            UrgentAlertPlayer.playHighRiskAlert(app)
+            triggerGuardianAlertWithNotice(result.scamCategory, result.riskScore)
         }
     }
 
@@ -358,8 +598,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (UrgentAlertPlayer.isPlaying.value) {
             UrgentAlertPlayer.stop()
         } else {
-            UrgentAlertPlayer.playHighRiskAlert(getApplication())
+            UrgentAlertPlayer.playHighRiskAlert(app)
         }
+    }
+
+    fun setGuardianEnabled(enabled: Boolean) {
+        GuardianPreferences.setEnabled(app, enabled)
+        val updated = GuardianPreferences.loadConfig(app)
+        _guardianConfig.value = updated
+        if (currentUserId.isNotBlank()) {
+            viewModelScope.launch {
+                cloudRepository.saveGuardianSettings(currentUserId, updated)
+            }
+        }
+    }
+
+    fun saveGuardianConfig(userName: String, phoneDigits: String) {
+        val current = _guardianConfig.value
+        val updated = current.copy(
+            userName = userName.trim(),
+            phoneDigits10 = phoneDigits.filter { it.isDigit() }.take(10)
+        )
+        GuardianPreferences.saveConfig(app, updated)
+        val saved = GuardianPreferences.loadConfig(app)
+        _guardianConfig.value = saved
+        _guardianNotice.value = GuardianUiNotice("Family Guardian contact saved.")
+        if (currentUserId.isNotBlank()) {
+            viewModelScope.launch {
+                cloudRepository.saveGuardianSettings(currentUserId, saved)
+            }
+        }
+    }
+
+    fun sendTestGuardianAlert() {
+        val config = _guardianConfig.value
+        if (!config.hasValidPhone) {
+            _guardianNotice.value = GuardianUiNotice("Enter a valid 10-digit trusted contact number first.")
+            return
+        }
+        val body = GuardianSmsSender.buildTestMessage(config.displayUserName)
+        handleGuardianSendResult(
+            result = GuardianSmsSender.sendSms(app, config.fullPhoneNumber, body),
+            successMessage = "Test Guardian SMS sent to ${config.fullPhoneNumber}."
+        )
+    }
+
+    private fun triggerGuardianAlertWithNotice(scamCategory: String, riskScore: Int) {
+        val result = GuardianSmsSender.sendAutoAlertIfEnabled(
+            context = app,
+            scamCategory = scamCategory,
+            riskScore = riskScore
+        )
+        if (result != GuardianSendResult.Skipped) {
+            val phone = _guardianConfig.value.fullPhoneNumber
+            handleGuardianSendResult(
+                result = result,
+                successMessage = "Guardian alert sent to $phone."
+            )
+        }
+    }
+
+    private fun handleGuardianSendResult(result: GuardianSendResult, successMessage: String) {
+        when (result) {
+            GuardianSendResult.Sent -> {
+                _guardianNotice.value = GuardianUiNotice(successMessage)
+            }
+            GuardianSendResult.Skipped -> Unit
+            is GuardianSendResult.PermissionDenied -> {
+                _guardianNotice.value = GuardianUiNotice(
+                    message = "SEND_SMS permission not granted. Send via your SMS app instead.",
+                    fallbackPhone = result.phone,
+                    fallbackBody = result.message
+                )
+            }
+            is GuardianSendResult.Failed -> {
+                _guardianNotice.value = GuardianUiNotice(
+                    message = "Auto SMS failed: ${result.reason}",
+                    fallbackPhone = result.phone,
+                    fallbackBody = result.message
+                )
+            }
+        }
+    }
+
+    fun clearGuardianNotice() {
+        _guardianNotice.value = null
     }
 
     fun stopSpeaking() {

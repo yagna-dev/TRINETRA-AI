@@ -33,11 +33,20 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -45,13 +54,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.auth.signOutUser
+import com.example.background.GuardianSmsSender
 import com.example.background.NotificationHelper
+import com.example.ui.components.AccountSheet
 import com.example.ui.components.ThreatDetailSheet
+import com.example.ui.screens.FamilyGuardianScreen
 import com.example.ui.screens.ManualScanScreen
 import com.example.ui.screens.ShieldScreen
 import com.example.ui.screens.ThreatLogScreen
@@ -92,11 +106,15 @@ private val NAV_ITEMS = listOf(
 @Composable
 fun TrinetraApp(
     viewModel: MainViewModel,
+    userDisplayName: String,
+    userEmail: String,
     pendingAlertId: Long,
     onAlertConsumed: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
 
     val dashboard by viewModel.dashboardState.collectAsStateWithLifecycle()
     val destination by viewModel.currentDestination.collectAsStateWithLifecycle()
@@ -108,6 +126,55 @@ fun TrinetraApp(
     val isTestingAlert by viewModel.isTestingAlert.collectAsStateWithLifecycle()
     val isScanningImage by viewModel.isScanningImage.collectAsStateWithLifecycle()
     val imageScanError by viewModel.imageScanError.collectAsStateWithLifecycle()
+    val guardianConfig by viewModel.guardianConfig.collectAsStateWithLifecycle()
+    val sendSmsGranted by viewModel.sendSmsGranted.collectAsStateWithLifecycle()
+    val guardianNotice by viewModel.guardianNotice.collectAsStateWithLifecycle()
+    val captureStatus by viewModel.captureStatus.collectAsStateWithLifecycle()
+    val cloudSyncStatus by viewModel.cloudSyncStatus.collectAsStateWithLifecycle()
+    val welcomeEmailNotice by viewModel.welcomeEmailNotice.collectAsStateWithLifecycle()
+
+    var showAccountSheet by remember { mutableStateOf(false) }
+    val userInitial = remember(userDisplayName, userEmail) {
+        userDisplayName.trim().firstOrNull()?.uppercaseChar()?.toString()
+            ?: userEmail.trim().firstOrNull()?.uppercaseChar()?.toString()
+            ?: "T"
+    }
+
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(welcomeEmailNotice) {
+        val message = welcomeEmailNotice ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(
+            message = message,
+            duration = SnackbarDuration.Long
+        )
+        viewModel.clearWelcomeEmailNotice()
+    }
+
+    LaunchedEffect(guardianNotice) {
+        val notice = guardianNotice ?: return@LaunchedEffect
+        val actionLabel = if (!notice.fallbackPhone.isNullOrBlank() && !notice.fallbackBody.isNullOrBlank()) {
+            "Open SMS"
+        } else {
+            null
+        }
+        val result = snackbarHostState.showSnackbar(
+            message = notice.message,
+            actionLabel = actionLabel,
+            duration = if (actionLabel != null) SnackbarDuration.Long else SnackbarDuration.Short
+        )
+        if (result == SnackbarResult.ActionPerformed &&
+            !notice.fallbackPhone.isNullOrBlank() &&
+            !notice.fallbackBody.isNullOrBlank()
+        ) {
+            GuardianSmsSender.openPrefilledSmsApp(
+                context = context,
+                fullPhoneNumber = notice.fallbackPhone,
+                message = notice.fallbackBody
+            )
+        }
+        viewModel.clearGuardianNotice()
+    }
 
     // Refresh permissions whenever returning from Android settings dialogs
     DisposableEffect(lifecycleOwner) {
@@ -140,6 +207,12 @@ fun TrinetraApp(
     }
 
     val postNotificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.refreshPermissions()
+    }
+
+    val sendSmsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
         viewModel.refreshPermissions()
@@ -195,11 +268,16 @@ fun TrinetraApp(
             when (destination) {
                 TrinetraDestination.SHIELD -> ShieldScreen(
                     state = dashboard,
+                    captureStatus = captureStatus,
                     isTestingAlert = isTestingAlert,
                     isScanningImage = isScanningImage,
+                    isGuardianActive = guardianConfig.isReadyForAlerts && sendSmsGranted,
+                    userInitial = userInitial,
                     imageScanError = imageScanError,
                     onToggleShield = viewModel::toggleShield,
                     onTestAlertSound = viewModel::toggleTestAlertSound,
+                    onOpenGuardian = { viewModel.navigateTo(TrinetraDestination.GUARDIAN) },
+                    onOpenAccount = { showAccountSheet = true },
                     onUploadScreenshot = launchScreenshotPicker,
                     onCapturePhoto = launchCameraCapture,
                     onDismissImageError = viewModel::clearImageScanError,
@@ -249,6 +327,24 @@ fun TrinetraApp(
                     onReport1930 = { NotificationHelper.dialCyberCrime1930(context) },
                     modifier = contentModifier
                 )
+
+                TrinetraDestination.GUARDIAN -> FamilyGuardianScreen(
+                    config = guardianConfig,
+                    sendSmsGranted = sendSmsGranted,
+                    lastFallbackPhone = guardianNotice?.fallbackPhone,
+                    lastFallbackBody = guardianNotice?.fallbackBody,
+                    onBack = { viewModel.navigateTo(TrinetraDestination.SHIELD) },
+                    onToggleEnabled = viewModel::setGuardianEnabled,
+                    onSaveConfig = viewModel::saveGuardianConfig,
+                    onRequestSendSmsPermission = {
+                        sendSmsPermissionLauncher.launch(Manifest.permission.SEND_SMS)
+                    },
+                    onSendTestAlert = viewModel::sendTestGuardianAlert,
+                    onOpenFallbackSms = { phone, body ->
+                        GuardianSmsSender.openPrefilledSmsApp(context, phone, body)
+                    },
+                    modifier = contentModifier
+                )
             }
         }
 
@@ -280,32 +376,39 @@ fun TrinetraApp(
                 }
                 Box(modifier = Modifier.weight(1f)) {
                     screenContent(Modifier.fillMaxSize())
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
                 }
             }
         } else {
             Scaffold(
                 containerColor = bgBase.copy(alpha = 0f),
                 contentWindowInsets = WindowInsets.safeDrawing,
+                snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
                 bottomBar = {
-                    NavigationBar(
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        tonalElevation = 0.dp
-                    ) {
-                        NAV_ITEMS.forEach { item ->
-                            val selected = destination == item.destination
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { viewModel.navigateTo(item.destination) },
-                                icon = {
-                                    NavIconWithOptionalBadge(
-                                        item = item,
-                                        selected = selected,
-                                        blockedCount = dashboard.threatsBlocked
-                                    )
-                                },
-                                label = { Text(stringResource(item.labelRes)) },
-                                modifier = Modifier.testTag(item.testTag)
-                            )
+                    if (destination != TrinetraDestination.GUARDIAN) {
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            tonalElevation = 0.dp
+                        ) {
+                            NAV_ITEMS.forEach { item ->
+                                val selected = destination == item.destination
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { viewModel.navigateTo(item.destination) },
+                                    icon = {
+                                        NavIconWithOptionalBadge(
+                                            item = item,
+                                            selected = selected,
+                                            blockedCount = dashboard.threatsBlocked
+                                        )
+                                    },
+                                    label = { Text(stringResource(item.labelRes)) },
+                                    modifier = Modifier.testTag(item.testTag)
+                                )
+                            }
                         }
                     }
                 }
@@ -317,6 +420,24 @@ fun TrinetraApp(
                 )
             }
         }
+    }
+
+    if (showAccountSheet) {
+        AccountSheet(
+            displayName = userDisplayName,
+            email = userEmail,
+            syncStatus = cloudSyncStatus,
+            onSyncNow = { viewModel.syncAllToCloud() },
+            onSignOut = {
+                showAccountSheet = false
+                signOutUser(
+                    credentialManager = credentialManager,
+                    scope = scope,
+                    onBeforeSignOut = { viewModel.prepareForSignOut() }
+                )
+            },
+            onDismiss = { showAccountSheet = false }
+        )
     }
 
     selectedAlert?.let { alert ->
